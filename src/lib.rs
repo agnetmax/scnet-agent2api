@@ -1,4 +1,4 @@
-//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.4.1）免费模型 Agent2API 提供商插件。
+//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.5.0）免费模型 Agent2API 提供商插件。
 //!
 //! 三种登录：账号密码（RSA-PKCS1 加密后表单提交）、手机短信验证码（先发码再校验）、
 //! 粘贴 LLM API KEY。登录成功后按桌面端同一流程签发/复用 Activity API Key，
@@ -48,7 +48,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.4.1";
+const CLIENT_VERSION: &str = "4.5.0";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
@@ -89,7 +89,7 @@ fn metadata() -> Value {
         "checkin": { "daily": true, "modes": ["checkin"],
             "description": "自动领取客户端活动券：clientActivity 领取兑换 + 设备序列号活动券兑换（每设备每账号一次）" },
         "login_methods": [
-            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码（4.4.1 需图形验证码）；密码经 RSA 加密后提交，不落地保存。" },
+            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码（4.5.0 需图形验证码）；密码经 RSA 加密后提交，不落地保存。" },
             { "kind": "sms", "hint": "手机号验证码登录" },
             { "kind": "token", "label": "粘贴 API KEY", "placeholder": "控制台 LLM API Key（sk-…）", "extra_fields": [] }
         ],
