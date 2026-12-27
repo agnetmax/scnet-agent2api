@@ -152,6 +152,21 @@ function callPlugin(method, params) {
   return reply.result;
 }
 
+const info = callPlugin('provider.info', {});
+const infoRules = info.error_rules || [];
+const infoQuota = infoRules.find((r) => r.id === 'quota');
+if (infoRules.length !== 8) throw new Error('provider.info 应声明 8 条路由错误规则，实际 ' + infoRules.length);
+if (!infoQuota || infoQuota.scope !== 'model' || infoQuota.code !== 'quota_exhausted' || infoQuota.action !== 'switch_account') {
+  throw new Error('quota 规则应为 402 quota_exhausted、按 model 作用域冷却并切换账号');
+}
+if (!(info.error_classifications || []).some((c) => c.kind === 'quota' && c.statuses?.includes(402) && c.codes?.includes('quota_exhausted'))) {
+  throw new Error('缺少 402 quota_exhausted → quota 错误分类');
+}
+if (!(info.error_semantics || []).some((s) => s.semantic === 'relogin_required' && s.codes?.includes('login_required'))) {
+  throw new Error('缺少 login_required → relogin_required 语义声明');
+}
+console.log('[PASS] provider.info 路由错误规则：8 条，402 quota_exhausted 按模型作用域冷却');
+
 const usage = callPlugin('usage.query', {});
 console.log(JSON.stringify(usage, null, 2));
 
