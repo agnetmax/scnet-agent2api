@@ -76,7 +76,9 @@ fn fallback_models() -> Vec<Value> {
 }
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": PROVIDER,
         "label": "SCNet 免费模型",
@@ -96,7 +98,7 @@ fn metadata() -> Value {
         "account_features": { "identifier": ["id"], "long_lived": true, "usage": true },
         "default_models": fallback_models()
     });
-    let mut meta = attach(
+    let meta = attach(
         meta,
         vec![
             class("auth", &[401], &["login_required"]),
@@ -120,13 +122,11 @@ fn metadata() -> Value {
             ),
         ],
     );
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert(
-            "error_semantics".to_string(),
-            json!([{ "semantic": "relogin_required", "codes": ["login_required"] }]),
-        );
-    }
-    meta
+    // SCNet 免费额度按模型独立计算，不能声明账号级 quota_exhausted；只声明登录失效语义。
+    attach_semantics(
+        meta,
+        vec![semantic(SEMANTIC_RELOGIN_REQUIRED, &["login_required"])],
+    )
 }
 
 fn file_label(locale: &str) -> &'static str {
@@ -732,8 +732,8 @@ fn password_interaction(step: &str, message: &str, image: Option<&str>, expires_
         "id": step, "title": "SCNet 账号密码登录", "message": message, "fields": fields
     });
     if let Some(image) = image {
-        // 宿主 Interaction 没有独立的位图字段：用 qr.imageDataUrl 渲染 4.4.1 图形验证码。
-        interaction["qr"] = json!({ "imageDataUrl": image, "expiresAt": expires_at });
+        // 宿主 Interaction 没有独立的位图字段：用 SDK 的 Qr 辅助类型承载 4.5.0 图形验证码。
+        interaction["qr"] = json!(login::Qr::image_data_url(image, expires_at));
     }
     interaction
 }
