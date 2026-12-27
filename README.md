@@ -4,9 +4,9 @@
 Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导入 ZIP 即可。
 
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
-- 当前版本：**0.1.11**（客户端指纹 `4.4.1`）
-- 最新包：`dist/scnet-agent2api-0.1.11-wasm32-unknown-unknown.zip`
-  （318,738 字节，SHA256 `6f1478ab2b80bd6e19ed3a0fba777ec0e1e22d0b4c2ab8a9a69baaaad58e48a8`）
+- 当前版本：**0.1.12**（客户端指纹 `4.4.1`）
+- 最新包：`dist/scnet-agent2api-0.1.12-wasm32-unknown-unknown.zip`
+  （322,667 字节，SHA256 `6eba994667583bb9d1f1eb0358b677b19b867a43f0ef975858e10f351559a4e0`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
 - 免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；其余模型上游返回 402，插件归类为 `quota_limited`。
 
@@ -18,6 +18,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 - **模型目录**：`/api/llm/v1/models`（需账号鉴权，`refresh_uses_account: true`），当前约 32 个模型。
 - **活动签到**：每日首次续期自动领客户端活动券（幂等）；设备券按 `device_serial` 领取，缺失则跳过。
 - **会话续期**：`/acx/user/users/current-user-info?includeToken=true&refresh=true`；401 用桌面令牌重建。
+- **路由错误处理**：声明 8 条提供商级规则与错误分类；`402 quota_exhausted` 按 `model` 作用域冷却并切换账号，`login_required` 映射为 `relogin_required`。
 - 上游 gzip / deflate / brotli 响应自解；SSE 自动补 usage 帧，供 TTFT 与 tokens/s 统计。
 
 ## 四种登录
@@ -71,6 +72,7 @@ pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 
 ## 版本记录
 
+- **0.1.12**：为 SCNet 补齐路由错误处理规则声明（`error_rules` / `error_classifications` / `error_semantics`）：8 条提供商级规则；`402 quota_exhausted` 仅冷却当前账号当前模型（`scope=model`），401/402/429 分类与 `login_required → relogin_required` 语义同步声明。
 - **0.1.11**：修复 issue #2 —— 移除 `accountStatus=Disable` 的 403 `account_suspended` 硬拦截，避免误杀未充值免费账号；可用性交由 `config/status`、`createActivityApiKey` 与额度接口真实返回判断。
 - **0.1.10**：账号密码登录改为交互式图形验证码（`isNeedCpatcha` / `getClientCaptcha`，`captchaKey` + `jsessionid`，`1006` 自动刷新重试）；禁用绕过验证码的旧静态密码表单。
 - **0.1.9**：适配 4.4.1 额度统计 `records` 分页与字符串 `totalBalance`；团队账户迁移 `curuser-group-list` + `account-init`；Activity Key 传 `accountId`；`CLIENT_VERSION=4.4.1`。
