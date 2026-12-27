@@ -165,6 +165,9 @@ if (!(info.error_classifications || []).some((c) => c.kind === 'quota' && c.stat
 if (!(info.error_semantics || []).some((s) => s.semantic === 'relogin_required' && s.codes?.includes('login_required'))) {
   throw new Error('缺少 login_required → relogin_required 语义声明');
 }
+if ((info.error_semantics || []).some((s) => s.semantic === 'quota_exhausted')) {
+  throw new Error('SCNet 额度按模型独立计算，不应声明账号级 quota_exhausted 语义');
+}
 console.log('[PASS] provider.info 路由错误规则：8 条，402 quota_exhausted 按模型作用域冷却');
 
 const usage = callPlugin('usage.query', {});
