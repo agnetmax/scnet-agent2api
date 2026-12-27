@@ -76,7 +76,8 @@ fn fallback_models() -> Vec<Value> {
 }
 
 fn metadata() -> Value {
-    json!({
+    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    let meta = json!({
         "id": PROVIDER,
         "label": "SCNet 免费模型",
         "order": 1,
@@ -94,7 +95,38 @@ fn metadata() -> Value {
         ],
         "account_features": { "identifier": ["id"], "long_lived": true, "usage": true },
         "default_models": fallback_models()
-    })
+    });
+    let mut meta = attach(
+        meta,
+        vec![
+            class("auth", &[401], &["login_required"]),
+            class("quota", &[402], &["quota_exhausted"]),
+            class("rate_limit", &[429], &["rate_limited"]),
+        ],
+        vec![
+            rule(
+                "quota",
+                "免费模型额度耗尽（402）",
+                "SCNet 免费额度按模型独立计算：仅冷却当前账号的当前模型并切换其他可用账号，不影响同账号下其他模型。",
+                "quota",
+                &[],
+                "quota_exhausted",
+                "switch_account",
+                "upstream",
+                600,
+                true,
+                3600,
+                "model",
+            ),
+        ],
+    );
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert(
+            "error_semantics".to_string(),
+            json!([{ "semantic": "relogin_required", "codes": ["login_required"] }]),
+        );
+    }
+    meta
 }
 
 fn file_label(locale: &str) -> &'static str {
