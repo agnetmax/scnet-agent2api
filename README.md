@@ -4,9 +4,9 @@
 Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导入 ZIP 即可。
 
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
-- 当前版本：**0.1.15**（客户端指纹 `4.5.0`）
-- 最新包：`dist/scnet-agent2api-0.1.15-wasm32-unknown-unknown.zip`
-  （323,569 字节，SHA256 `a60918ea57940c4b2681bafec42725c2f7ecef90d564d4e2ffa016e94954f6c6`）
+- 当前版本：**0.1.16**（客户端指纹 `4.5.0`）
+- 最新包：`dist/scnet-agent2api-0.1.16-wasm32-unknown-unknown.zip`
+  （326,540 字节，SHA256 `8f3958c6dc3526259f05181476bd56db48d952178e58bacc449451702d8f8d6a`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
 - 免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；其余模型上游返回 402，插件归类为 `quota_limited`。
 
@@ -17,7 +17,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
   **有效但剩余 0 的套餐保留窗口**，仅剔除过期/停用；无额度模型由预检直接拦截（HTTP 402 / `quota_exhausted`）。
 - **模型目录**：`/api/llm/v1/models`（需账号鉴权，`refresh_uses_account: true`），当前约 32 个模型。
 - **活动签到**：每日首次续期自动领客户端活动券（幂等）；设备券按 `device_serial` 领取，缺失则跳过。
-- **会话续期**：`/acx/user/users/current-user-info?includeToken=true&refresh=true`；401 用桌面令牌重建。
+- **会话续期**：按官方桌面端 3 小时节奏调用 `/acx/user/users/current-user-info?includeToken=true&refresh=true`，同步 `data.token` 与 Set-Cookie；仅 HTTP/业务码 401、业务码 1015 判过期并用桌面令牌 `tokenLogin` 重建；408/429/5xx/网络错误不误报重登。
 - **路由错误处理**：声明 8 条提供商级规则与错误分类；`402 quota_exhausted` 按 `model` 作用域冷却并切换账号，`login_required` 映射为 `relogin_required`。
 - 上游 gzip / deflate / brotli 响应自解；SSE 自动补 usage 帧，供 TTFT 与 tokens/s 统计。
 
@@ -74,6 +74,7 @@ pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 
 ## 版本记录
 
+- **0.1.16**：修复登录态频繁丢失：会话续期对齐官方 3 小时周期并加账号锁与缓存复查，`data.token` 优先写回（兼容 `accessToken`）；仅 401/1015 判过期并走无陈旧 Cookie 的 `tokenLogin`，暂时性 5xx/网络错误不再误报 `login_required`；`mgmt` 不再吸收失败响应的 Set-Cookie，支持删除过期 Cookie；查额度/签到/活动状态前按需续期，401 强制刷新重试一次；对话在暂时性续期失败时继续使用已有 API Key。
 - **0.1.15**：SDK 仓库停用 `beta` 分支并合并回 `main`；将 `Cargo.toml` 与默认 `build.ps1` 的 SDK 依赖从 `beta` 切回 `main`，修复默认构建 404；使用 12/29 最新 `main` SDK 编译验证通过，插件协议与功能无变化。
 - **0.1.14**：接入新版 SDK 标准化接口——`error_semantics` 改用 `attach_semantics` / `semantic` 声明 `login_required → relogin_required`（额度按模型独立计算，不声明账号级 `quota_exhausted`）；图形验证码交互改用 SDK `Qr::image_data_url`；WASM 导出 `a2a_message_limit`（128 MiB 通道上限）。
 - **0.1.13**：客户端指纹升级到 `4.5.0`（请求头 `version` 与登录 UA）；对齐 4.5.0 客户端核对后确认登录、额度统计、Activity Key、活动券与 LLM 接口协议未变，仅升版本号。
