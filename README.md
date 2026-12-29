@@ -4,9 +4,9 @@
 Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导入 ZIP 即可。
 
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
-- 当前版本：**0.1.14**（客户端指纹 `4.5.0`）
-- 最新包：`dist/scnet-agent2api-0.1.14-wasm32-unknown-unknown.zip`
-  （323,630 字节，SHA256 `dd90be1d6270cff1dcd93dee3144c755c66e9d08e60170cf83bb98af90b5269b`）
+- 当前版本：**0.1.15**（客户端指纹 `4.5.0`）
+- 最新包：`dist/scnet-agent2api-0.1.15-wasm32-unknown-unknown.zip`
+  （323,569 字节，SHA256 `a60918ea57940c4b2681bafec42725c2f7ecef90d564d4e2ffa016e94954f6c6`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
 - 免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；其余模型上游返回 402，插件归类为 `quota_limited`。
 
@@ -67,13 +67,14 @@ node smoke-test.mjs              # 真机全链路（自动读取本机桌面登
 构建：
 
 ```powershell
-pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-beta/wasm/sdk>
+pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 ```
 
-> 新版 `error_semantics` / `Qr` 辅助类型目前在 SDK 的 `beta` 分支，`Cargo.toml` 与默认构建脚本均已指向 `beta`。
+> SDK 的 `beta` 分支已并入并停用，`error_semantics` / `Qr` 等辅助类型现在位于 `main`；`Cargo.toml` 与默认构建脚本均指向 `main`。
 
 ## 版本记录
 
+- **0.1.15**：SDK 仓库停用 `beta` 分支并合并回 `main`；将 `Cargo.toml` 与默认 `build.ps1` 的 SDK 依赖从 `beta` 切回 `main`，修复默认构建 404；使用 12/29 最新 `main` SDK 编译验证通过，插件协议与功能无变化。
 - **0.1.14**：接入新版 SDK 标准化接口——`error_semantics` 改用 `attach_semantics` / `semantic` 声明 `login_required → relogin_required`（额度按模型独立计算，不声明账号级 `quota_exhausted`）；图形验证码交互改用 SDK `Qr::image_data_url`；WASM 导出 `a2a_message_limit`（128 MiB 通道上限）。
 - **0.1.13**：客户端指纹升级到 `4.5.0`（请求头 `version` 与登录 UA）；对齐 4.5.0 客户端核对后确认登录、额度统计、Activity Key、活动券与 LLM 接口协议未变，仅升版本号。
 - **0.1.12**：为 SCNet 补齐路由错误处理规则声明（`error_rules` / `error_classifications` / `error_semantics`）：8 条提供商级规则；`402 quota_exhausted` 仅冷却当前账号当前模型（`scope=model`），401/402/429 分类与 `login_required → relogin_required` 语义同步声明。
