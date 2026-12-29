@@ -22,6 +22,10 @@ const PROVIDER: &str = "scnet";
 const WEB: &str = "https://www.scnet.cn";
 const LLM_BASE: &str = "https://api.scnet.cn/api/llm/v1";
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// 与官方桌面端会话刷新周期一致（main-index.js `o$t=108e5`，3 小时）。
+const SESSION_REFRESH_MS: i64 = 10_800_000;
+/// 提前 30 分钟提示宿主续期，避免等到真正过期才刷。
+const SESSION_REFRESH_LEAD_MS: i64 = 30 * 60 * 1000;
 
 const LOGIN_PASSWORD: &str = "/ac/api/auth/loginDesktopClient.action";
 const SEND_SMS: &str = "/ac/api/auth/sendDesktopClientPhoneCode.action";
@@ -259,13 +263,34 @@ fn cookie_header(secret: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn cookie_attr_expired(attr: &str) -> bool {
+    let Some((name, value)) = attr.trim().split_once('=') else { return false; };
+    let name = name.trim();
+    let value = value.trim();
+    if name.eq_ignore_ascii_case("max-age") {
+        return value.trim_matches('"').parse::<i64>().map(|v| v <= 0).unwrap_or(false);
+    }
+    if name.eq_ignore_ascii_case("expires") {
+        return value.contains("1970") || value.contains("1969");
+    }
+    false
+}
+
 fn feed_cookies(secret: &mut Value, raw: &[(String, String)]) {
+    if !secret["cookies"].is_object() {
+        secret["cookies"] = json!({});
+    }
     for (name, value) in raw {
         if !name.eq_ignore_ascii_case("set-cookie") { continue; }
-        let pair = value.split(';').next().unwrap_or("").trim();
+        let mut attrs = value.split(';');
+        let pair = attrs.next().unwrap_or("").trim();
         let Some((key, _)) = pair.split_once('=') else { continue };
         let key = key.trim();
-        if key.is_empty() { continue; }
+        if key.is_empty() || key.eq_ignore_ascii_case("SKIP_SESSION_UPDATE") { continue; }
+        if attrs.any(cookie_attr_expired) {
+            if let Some(map) = secret["cookies"].as_object_mut() { map.remove(key); }
+            continue;
+        }
         secret["cookies"][key] = json!(pair);
     }
 }
@@ -285,23 +310,26 @@ fn mgmt(secret: &mut Value, method: &str, path: &str, body: Option<&Value>) -> R
     let bytes = body.map(|v| v.to_string().into_bytes());
     if bytes.is_some() { headers["content-type"] = json!("application/json"); }
     let resp = http::open_raw_timeout(method, &join_url(WEB, path), headers, bytes.as_deref(), 30_000)?;
-    feed_cookies(secret, &resp.headers_raw);
     let status = resp.status;
     let headers = resp.headers.clone();
+    let raw_headers = resp.headers_raw.clone();
     let raw = decode_bytes(&headers, resp.bytes(4 * 1024 * 1024)?)?;
     let v: Value = serde_json::from_slice(&raw)
-        .map_err(|_| Error::http(502, format!("SCNet 管理面响应不是 JSON（HTTP {status}")))?;
-    if status == 401 || v["code"].as_str() == Some("401") {
-        return Err(Error::http(401, "SCNet 会话已失效，请重新登录").with_code("login_required"));
-    }
+        .map_err(|_| Error::http(502, format!("SCNet 管理面响应不是 JSON（HTTP {status}）")))?;
     let code = v["code"].as_str().map(str::to_string)
         .or_else(|| v["code"].as_i64().map(|c| c.to_string()))
         .unwrap_or_default();
+    // 官方只在 HTTP 401 / 业务码 401 / 1015 时判会话过期；失败响应里的 Set-Cookie 不落到会话
+    // （401 常带清 Cookie，误写入后再走 tokenLogin 会带坏 Cookie 导致恢复失败）。
+    if status == 401 || matches!(code.as_str(), "401" | "1015") {
+        return Err(Error::http(401, "SCNet 会话已失效，请重新登录").with_code("login_required"));
+    }
     if !matches!(code.as_str(), "0" | "200") {
         let msg = text(&v, &["msg", "message", "error_description"]);
         return Err(Error::http(502, format!("SCNet 管理面错误 {code}：{msg}"))
             .with_code("scnet_mgmt_error"));
     }
+    feed_cookies(secret, &raw_headers);
     Ok(v["data"].clone())
 }
 
@@ -481,7 +509,9 @@ fn pick_group(list: &[Value]) -> Option<&Value> {
 
 fn enrich_session(secret: &mut Value) -> Result<()> {
     let info = mgmt(secret, "GET", &format!("{USER_INFO}?includeToken=true&refresh=true"), None)?;
-    if let Some(t) = info["accessToken"].as_str().filter(|t| !t.is_empty()) {
+    if let Some(t) = info["token"].as_str().filter(|t| !t.is_empty())
+        .or_else(|| info["accessToken"].as_str().filter(|t| !t.is_empty()))
+    {
         secret["access_token"] = json!(t);
     }
     secret["user_id"] = json!(info["id"].as_str().map(str::to_string)
@@ -1317,13 +1347,15 @@ fn checkin_report(r: &Value) -> Value {
 
 /// 只读预览：活动列表 + 批量 redeem-status，绝不附带领取副作用。
 fn claim_status() -> Result<Value> {
-    let mut secret = sdk::account()?["secret"].clone();
-    if secret["login_kind"].as_str() == Some("key")
-        || secret["access_token"].as_str().unwrap_or("").is_empty()
+    let initial = sdk::account()?["secret"].clone();
+    if initial["login_kind"].as_str() == Some("key")
+        || initial["access_token"].as_str().unwrap_or("").is_empty()
     {
         return Ok(json!({ "status": "unknown", "claimable": false, "retryAt": Value::Null,
             "resultUnconfirmed": false, "note": "KEY 登录无管理面会话，无法查询活动券状态" }));
     }
+    let _ = ensure(false)?;
+    let mut secret = sdk::account()?["secret"].clone();
     let list = mgmt(&mut secret, "POST", ACTIVITY_LIST, Some(&json!({
         "activityName": "", "activityType": "clientActivity", "createBy": "",
         "endTime": "", "page": 1, "size": 20, "startTime": "",
@@ -1375,34 +1407,75 @@ fn claim_status() -> Result<Value> {
 
 // ---------------------------------------------------------------- token 续期
 
+fn session_cached(secret: &Value) -> Option<String> {
+    let key = secret["api_key"].as_str().unwrap_or("");
+    if key.is_empty() { return None; }
+    let refreshed = secret["refreshedAt"].as_i64().unwrap_or(0);
+    if refreshed <= 0 { return None; }
+    if sdk::now().saturating_sub(refreshed) < SESSION_REFRESH_MS {
+        return Some(key.to_string());
+    }
+    None
+}
+
+/// 取可用 API Key；仅按官方桌面端的 3 小时节奏维护管理面会话，1 小时内重复调用直接命中缓存。
+/// 只有确认会话过期（HTTP/业务码 401、业务码 1015）才走 tokenLogin 恢复并上报 login_required；
+/// 408/429/5xx/网络等暂时性错误原样抛给宿主做路由重试，不能把账号误标成需重新登录。
 fn ensure(force: bool) -> Result<String> {
-    let original = sdk::account()?["secret"].clone();
-    let mut secret = original.clone();
-    let kind = secret["login_kind"].as_str().unwrap_or("password").to_string();
+    let first = sdk::account()?["secret"].clone();
+    let kind = first["login_kind"].as_str().unwrap_or("password").to_string();
     if kind == "key" {
-        let key = secret["api_key"].as_str().unwrap_or("").to_string();
+        let key = first["api_key"].as_str().unwrap_or("").to_string();
         if key.is_empty() { return Err(Error::http(401, "缺少 API Key").with_code("login_required")); }
         return Ok(key);
     }
-    let token = secret["access_token"].as_str().unwrap_or("").to_string();
-    if token.is_empty() { return Err(Error::http(401, "缺少 SCNet 会话").with_code("login_required")); }
-    let recent = secret["refreshedAt"].as_i64().unwrap_or(0);
-    if !force && recent > 0 && sdk::now() - recent < 60_000 && !secret["api_key"].as_str().unwrap_or("").is_empty() {
-        return Ok(secret["api_key"].as_str().unwrap_or("").to_string());
+    if !force {
+        if let Some(key) = session_cached(&first) { return Ok(key); }
     }
-    // 会话续期：refresh=true 拿新 token；401 时用 desktopToken 重建 Cookie。
+    let _lock = sdk::AccountLock::acquire()?;
+    let original = sdk::account()?["secret"].clone();
+    let kind = original["login_kind"].as_str().unwrap_or("password").to_string();
+    if kind == "key" {
+        let key = original["api_key"].as_str().unwrap_or("").to_string();
+        if key.is_empty() { return Err(Error::http(401, "缺少 API Key").with_code("login_required")); }
+        return Ok(key);
+    }
+    if !force {
+        if let Some(key) = session_cached(&original) { return Ok(key); }
+    }
+    let token = original["access_token"].as_str().unwrap_or("").to_string();
+    if token.is_empty() { return Err(Error::http(401, "缺少 SCNet 会话").with_code("login_required")); }
+    let mut secret = original.clone();
+    // 会话续期：refresh=true 校验/续期；仅 401/1015 时用 desktopToken 重建 Cookie。
     let mut refreshed = mgmt(&mut secret, "GET", &format!("{USER_INFO}?includeToken=true&refresh=true"), None);
-    if refreshed.is_err() {
+    if let Err(err) = &refreshed {
+        if err.code.as_deref() != Some("login_required") {
+            return Err(err.clone());
+        }
         let form = format!("desktopToken={}&sensors_anon_id=", form_encode(&token));
-        let (v, resp) = auth_form(LOGIN_TOKEN, &form, &cookie_header(&secret))?;
-        login_code_ok(&v)?;
+        // 与官方 tokenLogin 一致：不携带失败响应的陈旧 Cookie；重建成功后以新响应 Cookie 为准。
+        let (v, resp) = auth_form(LOGIN_TOKEN, &form, "")?;
+        let code = response_code(&v);
+        if !matches!(code.as_str(), "0" | "200") {
+            let msg = text(&v, &["msg", "message"]);
+            if matches!(code.as_str(), "401" | "1015") {
+                return Err(Error::http(401, format!("SCNet 会话已失效，请重新登录（{code}）：{msg}"))
+                    .with_code("login_required"));
+            }
+            return Err(Error::http(502, format!("SCNet 令牌重建失败 {code}：{msg}"))
+                .with_code("scnet_login_error"));
+        }
+        secret["cookies"] = json!({});
         feed_cookies(&mut secret, &resp);
         let new_token = text(&v["data"], &["token", "accessToken"]);
         if !new_token.is_empty() { secret["access_token"] = json!(new_token); }
         refreshed = mgmt(&mut secret, "GET", &format!("{USER_INFO}?includeToken=true&refresh=true"), None);
     }
-    let info = refreshed.map_err(|_| Error::http(401, "SCNet 会话已失效，请重新登录").with_code("login_required"))?;
-    if let Some(t) = info["accessToken"].as_str().filter(|t| !t.is_empty()) {
+    let info = refreshed?;
+    // 官方客户端取 data.token，旧代码只读 data.accessToken 会丢掉服务端轮换的新令牌。
+    if let Some(t) = info["token"].as_str().filter(|t| !t.is_empty())
+        .or_else(|| info["accessToken"].as_str().filter(|t| !t.is_empty()))
+    {
         secret["access_token"] = json!(t);
     }
     if secret["api_key"].as_str().unwrap_or("").is_empty() {
@@ -1418,9 +1491,19 @@ fn ensure(force: bool) -> Result<String> {
     Ok(secret["api_key"].as_str().unwrap_or("").to_string())
 }
 
-fn expiring(_params: &Value) -> bool {
-    // SCNet accessToken 无公开 exp；失效靠 401 → token.refresh 兜底。
-    false
+fn expiring(params: &Value) -> bool {
+    let Ok(record) = sdk::account() else { return false };
+    let secret = &record["secret"];
+    if secret["login_kind"].as_str() == Some("key")
+        || secret["api_key"].as_str().unwrap_or("").is_empty()
+        || secret["access_token"].as_str().unwrap_or("").is_empty()
+    {
+        return false;
+    }
+    let refreshed = secret["refreshedAt"].as_i64().unwrap_or(0);
+    if refreshed <= 0 { return true; }
+    let lead = sdk::expiring_lead(params, SESSION_REFRESH_LEAD_MS);
+    sdk::now().saturating_sub(refreshed) >= SESSION_REFRESH_MS.saturating_sub(lead)
 }
 
 // ---------------------------------------------------------------- models / usage
@@ -1491,16 +1574,29 @@ fn statistics_records(secret: &mut Value, account_id: &str) -> Result<(Vec<Value
 }
 
 fn usage_query() -> Result<Value> {
-    let mut secret = sdk::account()?["secret"].clone();
-    if secret["login_kind"].as_str() == Some("key") || secret["access_token"].as_str().unwrap_or("").is_empty() {
+    let initial = sdk::account()?["secret"].clone();
+    if initial["login_kind"].as_str() == Some("key") || initial["access_token"].as_str().unwrap_or("").is_empty() {
         return Ok(json!({ "provider": PROVIDER, "plan": "免费额度", "windows": [],
             "note": "KEY 登录无管理面会话；额度请在超算互联网控制台查看" }));
     }
+    // 查额度前先按需续期，避免长时间空闲后直接拿过期会话打管理面把账号误标成需重登。
+    let _ = ensure(false)?;
+    let mut secret = sdk::account()?["secret"].clone();
     let account_id = secret["account_id"].as_str().unwrap_or("").to_string();
     if account_id.is_empty() {
         return Ok(json!({ "provider": PROVIDER, "windows": [] }));
     }
-    let (records, official_total) = statistics_records(&mut secret, &account_id)?;
+    let (records, official_total) = match statistics_records(&mut secret, &account_id) {
+        Ok(value) => value,
+        Err(e) if e.code.as_deref() == Some("login_required") => {
+            // 宿主侧缓存的会话可能刚被服务端回收：强制刷新一次再重试，确实失效才上报重登。
+            let _ = ensure(true)?;
+            let mut retry_secret = sdk::account()?["secret"].clone();
+            let retry_account_id = retry_secret["account_id"].as_str().unwrap_or("").to_string();
+            statistics_records(&mut retry_secret, &retry_account_id)?
+        }
+        Err(e) => return Err(e),
+    };
     // 同一模型的多个套餐自动叠加：剩余与总量都求和。
     // 有效套餐（未停用、未过期）一律建窗口，剩余为 0 也保留 —— 面板才能显示「该模型 0 额度」，
     // 限制器也才有分模型数据可判；过期的套餐由 plan_enabled 剔除。不输出总额窗口。
@@ -2025,7 +2121,14 @@ fn relay_json(v: Value) -> Result<()> {
 }
 
 fn conversation(params: &mut Value) -> Result<()> {
-    let key = ensure(false)?;
+    let account_before = sdk::account()?;
+    let cached_key = account_before["secret"]["api_key"].as_str().unwrap_or("").to_string();
+    let key = match ensure(false) {
+        Ok(key) => key,
+        // 会话续期暂时性失败（超时/5xx/限流）不应阻断已有 API Key 的对话，也不该把账号标成需重登。
+        Err(e) if e.code.as_deref() != Some("login_required") && !cached_key.is_empty() => cached_key,
+        Err(e) => return Err(e),
+    };
     let secret = sdk::account()?["secret"].clone();
     let protected = vec![
         key.clone(),
@@ -2151,6 +2254,10 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             {
                 return Ok(checkin_report(&json!({ "claimed": [], "skipped": [], "failed": [],
                     "note": "KEY 登录无管理面会话；填写设备序列号后可领设备活动券" })));
+            }
+            if secret["login_kind"].as_str() != Some("key") && !secret["access_token"].as_str().unwrap_or("").is_empty() {
+                let _ = ensure(false)?;
+                secret = sdk::account()?["secret"].clone();
             }
             let result = checkin(&mut secret)?;
             secret["lastCheckinDay"] = json!(beijing_day());
