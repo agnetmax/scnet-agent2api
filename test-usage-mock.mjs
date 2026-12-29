@@ -53,7 +53,7 @@ const account = {
   id: 'acc-test', provider: 'scnet', identity: 'scnet-test',
   name: '测试账号',
   public: { name: '测试账号' },
-  secret: { access_token: 'test-token', account_id: 'acc-1', api_key: 'sk-test', login_kind: 'password', expires_at: now + 24 * HOUR },
+  secret: { access_token: 'test-token', account_id: 'acc-1', api_key: 'sk-test', login_kind: 'password', refreshedAt: now, cookies: {} },
 };
 
 const stateStore = new Map();
