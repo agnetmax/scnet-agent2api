@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-wasm-scnet"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Agent2API provider plugin: SCNet (超算互联网 / 曙光计算服务) free models via password / SMS / API key"
@@ -28,3 +28,4 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
