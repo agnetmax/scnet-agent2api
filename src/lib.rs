@@ -1,4 +1,4 @@
-//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.5.0）免费模型 Agent2API 提供商插件。
+//! SCNet（国家超算互联网 / 曙光 "计算服务" 桌面端 4.5.1）免费模型 Agent2API 提供商插件。
 //!
 //! 三种登录：账号密码（RSA-PKCS1 加密后表单提交）、手机短信验证码（先发码再校验）、
 //! 粘贴 LLM API KEY。登录成功后按桌面端同一流程签发/复用 Activity API Key，
@@ -45,6 +45,9 @@ const KEY_CREATE: &str = "/acx/llm/api-key/create";
 const CONFIG_STATUS: &str = "/acx/llm/account/config/status";
 const CONFIG_AUTHORIZE: &str = "/acx/llm/account/config/authorize";
 const STATISTICS: &str = "/acx/charge/account/llmapi/resource/list/statistics";
+const FREE_QUOTA_QUERY: &str = "/acx/llm/account/model/free-quota/query";
+const FREE_QUOTA_BATCH: &str = "/acx/llm/account/model/free-quota/batch";
+const SETTING_FREE_QUOTA_ONLY: &str = "freeQuotaOnly";
 const ACTIVITY_LIST: &str = "/acx/operation/market/activity/published/list";
 const ACTIVITY_CLAIM: &str = "/acx/market/coupon/claim-and-redeem";
 const COUPON_REDEEM: &str = "/acx/market/coupon/activity/redeem";
@@ -52,7 +55,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.5.0";
+const CLIENT_VERSION: &str = "4.5.1";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
@@ -79,6 +82,23 @@ fn fallback_models() -> Vec<Value> {
     .collect()
 }
 
+fn settings_schema() -> Value {
+    json!({
+        "version": 1,
+        "title": "SCNet 免费模型",
+        "description": "与 SCNet 官方账号的按模型「仅使用免费额度」开关同步：开启时把账号下模型设为仅使用免费额度，额度用尽/过期即停止调用；关闭时关闭该开关，允许按模型定价继续计费。仅团队 Leader 可修改官方策略，非 Leader 会在额度页提示。",
+        "fields": [
+            {
+                "key": SETTING_FREE_QUOTA_ONLY,
+                "label": "仅使用免费额度",
+                "description": "开启（默认）：自动把账号额度记录中的模型官方开关设为开启，并在本地按免费额度预检拦截，避免按量扣费。关闭：自动把这些模型的官方开关设为关闭（允许按模型定价继续调用），本地不再按免费额度拦截；非团队 Leader 修改失败时会在额度页提示，官方仍按原策略执行。",
+                "type": "boolean",
+                "default": true
+            }
+        ]
+    })
+}
+
 fn metadata() -> Value {
     use agent2api_wasm_sdk::error_rules::{
         attach, attach_semantics, class, rule, semantic, SEMANTIC_RELOGIN_REQUIRED,
@@ -95,11 +115,13 @@ fn metadata() -> Value {
         "checkin": { "daily": true, "modes": ["checkin"],
             "description": "自动领取客户端活动券：clientActivity 领取兑换 + 设备序列号活动券兑换（每设备每账号一次）" },
         "login_methods": [
-            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码（4.5.0 需图形验证码）；密码经 RSA 加密后提交，不落地保存。" },
+            { "kind": "browser", "button": "账号密码登录", "hint": "超算互联网账号密码（4.5.1 需图形验证码）；密码经 RSA 加密后提交，不落地保存。" },
             { "kind": "sms", "hint": "手机号验证码登录" },
             { "kind": "token", "label": "粘贴 API KEY", "placeholder": "控制台 LLM API Key（sk-…）", "extra_fields": [] }
         ],
         "account_features": { "identifier": ["id"], "long_lived": true, "usage": true },
+        "settings_schema": settings_schema(),
+        "settings_group": { "label": "SCNet" },
         "default_models": fallback_models()
     });
     let meta = attach(
@@ -656,7 +678,9 @@ fn view(secret: &Value) -> Value {
         "hasSession": !token.is_empty(),
         "hasRefreshToken": false,
         "canRefresh": !token.is_empty(),
-        "desktopAuth": false
+        "desktopAuth": false,
+        // 账号列表公开视图按前端既有键名读取长期有效标记；与 metadata.account_features.long_lived 保持一致。
+        "longLived": true
     })
 }
 
@@ -1597,20 +1621,29 @@ fn usage_query() -> Result<Value> {
         }
         Err(e) => return Err(e),
     };
+    // 刷新额度时同步官方「仅使用免费额度」开关（开启/关闭双向，1h 缓存，失败不阻断用量查询）。
+    let mut policy_secret = sdk::account()?["secret"].clone();
+    let policy_account_id = policy_secret["account_id"].as_str().unwrap_or("").trim().to_string();
+    let policy_note = if policy_account_id.is_empty() {
+        None
+    } else {
+        sync_free_only_policy(&mut policy_secret, &policy_account_id, &records)
+    };
     // 同一模型的多个套餐自动叠加：剩余与总量都求和。
     // 有效套餐（未停用、未过期）一律建窗口，剩余为 0 也保留 —— 面板才能显示「该模型 0 额度」，
     // 限制器也才有分模型数据可判；过期的套餐由 plan_enabled 剔除。不输出总额窗口。
-    let plans = merge_plans(&records);
+    let plans = merge_plans(&records).plans;
     let mut windows: Vec<Value> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
     let mut total_left = 0.0f64;
     for p in &plans {
         let used = (p.limit - p.balance).max(0.0);
         total_left += p.balance;
+        let base_label = plan_base_label(p);
         let label = if p.plans > 1 {
-            format!("{}（{} 个套餐叠加）", p.model, p.plans)
+            format!("{base_label}（{} 个套餐叠加）", p.plans)
         } else {
-            p.model.clone()
+            base_label
         };
         let percent = if p.limit > 0.0 { p.balance / p.limit * 100.0 } else { 0.0 };
         // 不写 window 字段：宿主把未知窗口码原样当标题（会显示成 "model"），
@@ -1640,30 +1673,55 @@ fn usage_query() -> Result<Value> {
     // 否则「剩余额度 < 阈值」的条件永远判不出真假，账号不会被限制器跳过。
     // 4.3.0 起上游直接给官方合计 totalBalance（4.4.1 实测为字符串数值），优先采用；缺失时退回各模型剩余求和。
     usage["totalLeft"] = json!(official_total.unwrap_or(total_left));
+    if let Some(note) = policy_note {
+        usage["note"] = json!(note);
+    }
     Ok(usage)
 }
 
 // ---------------------------------------------------------------- 错误分类
+
+fn body_error_code(body: &Value) -> String {
+    for value in [&body["error"]["code"], &body["code"]] {
+        if let Some(code) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return code.to_string();
+        }
+        if let Some(code) = value.as_i64() {
+            return code.to_string();
+        }
+    }
+    String::new()
+}
+
+fn is_quota_error(status: u16, body: &Value) -> bool {
+    let code = body_error_code(body);
+    let raw = text(body, &["msg", "message", "error_description"]);
+    let raw = if raw.is_empty() {
+        body["error"]["message"].as_str().unwrap_or("").to_string()
+    } else { raw };
+    status == 402
+        || status == 434
+        || matches!(code.as_str(), "402" | "434")
+        || raw.contains("Insufficient Balance")
+        || raw.to_ascii_lowercase().contains("free quota for this model has been exhausted or expired")
+}
 
 fn classify(status: u16, body: &Value) -> Value {
     let raw = text(body, &["msg", "message", "error_description"]);
     let raw = if raw.is_empty() {
         body["error"]["message"].as_str().unwrap_or("").to_string()
     } else { raw };
-    let code = body["error"]["code"].as_str().unwrap_or("")
-        .to_string();
+    let code = body_error_code(body);
     let kind = if status == 401 || status == 403 || code == "401" {
         "token_expired"
-    } else if status == 402 || code == "402" || raw.contains("Insufficient Balance") {
-        "quota_limited"
-    } else if status == 429 {
+    } else if is_quota_error(status, body) || status == 429 {
         "quota_limited"
     } else {
         "fatal"
     };
     let mapped = match kind {
         "token_expired" => 401,
-        "quota_limited" => if status == 402 { 402 } else { 429 },
+        "quota_limited" => if status == 429 { 429 } else { 402 },
         _ => match status { 400 | 404 | 413 | 422 | 503 => status, _ => 502 },
     };
     json!({ "kind": kind, "status": mapped, "message": raw, "upstream_code": null, "reset_at": null })
@@ -1691,9 +1749,20 @@ struct QuotaPlan {
     expires_at: i64,
 }
 
-const QUOTA_CACHE_KEY: &str = "scnet-quota-plans-v5";
-const QUOTA_CACHE_SCHEMA: u32 = 5;
+#[derive(Clone, Default)]
+struct QuotaSnapshot {
+    /// 有效套餐（未停用、未过期），有效但余额为 0 的也保留。
+    plans: Vec<QuotaPlan>,
+    /// 历史上出现过的按模型专属套餐名（含过期/停用），用于防止 `LLMAPI` 通用包误覆盖专属模型。
+    known_models: Vec<String>,
+}
+
+const QUOTA_CACHE_KEY: &str = "scnet-quota-plans-v7";
+const QUOTA_CACHE_SCHEMA: u32 = 7;
 const QUOTA_CACHE_TTL_MS: i64 = 60_000;
+const FREE_ONLY_SYNC_KEY: &str = "scnet-free-only-sync-v2";
+const FREE_ONLY_SYNC_SCHEMA: u32 = 2;
+const FREE_ONLY_SYNC_TTL_MS: i64 = 3_600_000;
 
 /// 单个套餐条目 → (剩余, 总量)。总量优先取 purchaseCount（套餐购买额度），缺失时退回剩余量。
 fn plan_amounts(r: &Value) -> (f64, f64) {
@@ -1804,12 +1873,43 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
     Some(utc_sec.saturating_mul(1000))
 }
 
+/// 通用资源包识别：`LLMAPI` 及派生 ID（`LLMAPI-*` / `LLMAPI_*`）不是模型名，
+/// 不能当作按模型专属额度匹配，也不能挡住其他模型。
+fn is_generic_quota_package(model: &str) -> bool {
+    let upper = model.trim().to_ascii_uppercase();
+    upper == "LLMAPI" || upper.starts_with("LLMAPI-") || upper.starts_with("LLMAPI_")
+}
+
+/// 4.5.1 客户端同款模型键：`resourceId` 大写等于 `LLMAPI` 时统一归为通用包；
+/// 否则优先非空 `modelName`，再回退 `resourceId`。
+fn record_model_key(r: &Value) -> String {
+    let resource = r["resourceId"].as_str().map(str::trim).unwrap_or("");
+    if resource.eq_ignore_ascii_case("LLMAPI") {
+        return "LLMAPI".to_string();
+    }
+    if let Some(name) = r["modelName"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    resource.to_string()
+}
+
 /// 把上游「套餐×模型」条目叠加成「模型」条目：同模型多套餐剩余/总量各自求和。
-fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
-    let mut acc: Vec<QuotaPlan> = Vec::new();
+/// 同时记录所有出现过的按模型专属套餐名（含过期/停用），供预检判断通用包是否适用。
+fn merge_plans(list: &[Value]) -> QuotaSnapshot {
+    let mut snapshot = QuotaSnapshot::default();
     for r in list {
-        let model = r["resourceId"].as_str().unwrap_or("").trim();
-        if model.is_empty() || !plan_enabled(r) {
+        let model = record_model_key(r);
+        if model.is_empty() {
+            continue;
+        }
+        let generic = is_generic_quota_package(&model);
+        if !generic {
+            let lower = model.to_ascii_lowercase();
+            if !snapshot.known_models.iter().any(|m| m.to_ascii_lowercase() == lower) {
+                snapshot.known_models.push(model.clone());
+            }
+        }
+        if !plan_enabled(r) {
             continue;
         }
         let (balance, limit) = plan_amounts(r);
@@ -1817,6 +1917,7 @@ fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
             continue; // 没有购买量的空套餐
         }
         let expiry = plan_expiry(r);
+        let acc = &mut snapshot.plans;
         match acc.iter_mut().find(|p| p.model == model) {
             Some(p) => {
                 p.balance += balance;
@@ -1824,19 +1925,19 @@ fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
                 p.plans += 1;
                 p.expires_at = p.expires_at.max(expiry);
             }
-            None => acc.push(QuotaPlan { model: model.to_string(), balance, limit, plans: 1, expires_at: expiry }),
+            None => acc.push(QuotaPlan { model, balance, limit, plans: 1, expires_at: expiry }),
         }
     }
-    acc
+    snapshot
 }
 
 /// 读额度清单：优先账号作用域缓存（宿主 TTL 60s），未命中再打管理面统计接口。
 /// None 表示无管理面会话（KEY 登录 / 令牌缺失），无法判定。
-fn quota_plans() -> Option<Vec<QuotaPlan>> {
-    if let Ok(snapshot) = state::get(Scope::Account, QUOTA_CACHE_KEY, QUOTA_CACHE_SCHEMA) {
-        if let Some(list) = snapshot.value["plans"].as_array() {
-            let parsed: Vec<QuotaPlan> = list
-                .iter()
+fn quota_plans() -> Option<QuotaSnapshot> {
+    let desired_free_only = free_quota_only_enabled();
+    if let Ok(cached) = state::get(Scope::Account, QUOTA_CACHE_KEY, QUOTA_CACHE_SCHEMA) {
+        let plans: Vec<QuotaPlan> = cached.value["plans"].as_array().map(|list| {
+            list.iter()
                 .filter_map(|p| {
                     let model = p["model"].as_str()?.to_string();
                     Some(QuotaPlan {
@@ -1847,10 +1948,15 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
                         expires_at: p["expiresAt"].as_i64().unwrap_or(0),
                     })
                 })
-                .collect();
-            if !parsed.is_empty() {
-                return Some(parsed);
-            }
+                .collect()
+        }).unwrap_or_default();
+        let known_models: Vec<String> = cached.value["knownModels"].as_array()
+            .map(|list| list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        // 用户切换「仅使用免费额度」后，缓存里的开关态与实际设置不一致时立即重拉并同步官方策略。
+        let cache_setting_matches = cached.value["freeOnly"].as_bool() == Some(desired_free_only);
+        if cache_setting_matches && (!plans.is_empty() || !known_models.is_empty()) {
+            return Some(QuotaSnapshot { plans, known_models });
         }
     }
     let mut secret = sdk::account().ok()?["secret"].clone();
@@ -1865,11 +1971,17 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
         return None;
     }
     let (records, _) = statistics_records(&mut secret, &account_id).ok()?;
-    let acc = merge_plans(&records);
+    let _ = sync_free_only_policy(&mut secret, &account_id, &records);
+    let snapshot = merge_plans(&records);
+    if snapshot.plans.is_empty() && snapshot.known_models.is_empty() {
+        return None;
+    }
     let value = json!({
-        "plans": acc.iter()
+        "plans": snapshot.plans.iter()
             .map(|p| json!({ "model": p.model, "balance": p.balance, "limit": p.limit, "plans": p.plans, "expiresAt": p.expires_at }))
             .collect::<Vec<_>>(),
+        "knownModels": snapshot.known_models,
+        "freeOnly": desired_free_only,
         "at": sdk::now()
     });
     let revision = state::get(Scope::Account, QUOTA_CACHE_KEY, QUOTA_CACHE_SCHEMA)
@@ -1883,19 +1995,55 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
         value,
         QUOTA_CACHE_TTL_MS,
     );
-    Some(acc)
+    Some(snapshot)
 }
 
 /// 模型命中判定：允许请求名带后缀（如 `SCNet-Max-128k` → `SCNet-Max`），大小写不敏感。
+/// 通用资源包（`LLMAPI` 及派生 ID）不是按模型额度，不参与模型命中。
 fn quota_plan_hit<'a>(plans: &'a [QuotaPlan], model: &str) -> Option<&'a QuotaPlan> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
     plans.iter().find(|p| {
+        if is_generic_quota_package(&p.model) {
+            return false;
+        }
         let pm = p.model.to_ascii_lowercase();
         pm == lower || lower.starts_with(&pm)
     })
+}
+
+fn known_model_hit<'a>(models: &'a [String], model: &str) -> Option<&'a str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    models.iter().find(|m| {
+        let mm = m.to_ascii_lowercase();
+        mm == lower || lower.starts_with(&mm)
+    }).map(String::as_str)
+}
+
+/// 通用资源包合计余额；None 表示没有通用资源包记录（不代表余额 0）。
+fn generic_quota_total(plans: &[QuotaPlan]) -> Option<f64> {
+    let mut found = false;
+    let mut total = 0.0;
+    for p in plans {
+        if is_generic_quota_package(&p.model) {
+            found = true;
+            total += p.balance;
+        }
+    }
+    found.then_some(total)
+}
+
+fn plan_base_label(p: &QuotaPlan) -> String {
+    if is_generic_quota_package(&p.model) {
+        format!("{}（通用资源包）", p.model)
+    } else {
+        p.model.clone()
+    }
 }
 
 fn plan_available_text(plans: &[QuotaPlan]) -> String {
@@ -1904,73 +2052,311 @@ fn plan_available_text(plans: &[QuotaPlan]) -> String {
     }
     plans
         .iter()
-        .map(|p| format!("{}(剩 {:.0})", p.model, p.balance))
+        .map(|p| format!("{}(剩 {:.0})", plan_base_label(p), p.balance))
         .collect::<Vec<_>>()
         .join(" / ")
 }
 
-/// 请求前预检（限制器核心）：模型不在免费额度清单 → 直接 402，不下发上游；
-/// 在清单但余额为 0 → 直接 402「额度已用尽」。读不到明细（KEY 登录）时放行，交给 402 兜底。
-fn preflight_quota(model: &str) -> Option<Error> {
-    if model.trim().is_empty() {
+/// 4.5.1 新增的按模型「仅使用免费额度」策略查询：
+/// `POST /acx/llm/account/model/free-quota/query` → `[{modelName, enabled, exhausted}]`。
+/// 只读状态用于拦截提示；开关同步由 `sync_free_only_policy` 负责。
+fn free_quota_query(secret: &mut Value, account_id: &str, model_names: &[String]) -> Result<Vec<Value>> {
+    let data = mgmt(
+        secret,
+        "POST",
+        FREE_QUOTA_QUERY,
+        Some(&json!({ "accountId": account_id, "modelNames": model_names })),
+    )?;
+    Ok(data.as_array().cloned().unwrap_or_default())
+}
+
+fn quota_policy(model: &str) -> Option<Value> {
+    let model = model.trim();
+    if model.is_empty() {
         return None;
     }
-    let plans = quota_plans()?;
-    if plans.is_empty() {
+    let mut secret = sdk::account().ok()?["secret"].clone();
+    if secret["login_kind"].as_str() == Some("key")
+        || secret["access_token"].as_str().unwrap_or("").is_empty()
+        || secret["account_id"].as_str().unwrap_or("").trim().is_empty()
+    {
         return None;
     }
-    match quota_plan_hit(&plans, model) {
-        None => Some(
-            Error::http(
-                402,
-                format!(
-                    "模型「{model}」不在本账号的免费额度范围｜当前有额度的模型：{}。请换用免费模型，或到超算互联网控制台为该模型开通额度。",
-                    plan_available_text(&plans)
-                ),
-            )
-            .with_code("quota_exhausted"),
-        ),
-        Some(p) if p.balance <= 0.0 => Some(
-            Error::http(
-                402,
-                format!(
-                    "模型「{model}」的免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）｜额度重置或领取活动券后即可继续。",
-                    p.limit,
-                    p.plans
-                ),
-            )
-            .with_code("quota_exhausted"),
-        ),
-        Some(_) => None,
+    let account_id = secret["account_id"].as_str().unwrap_or("").trim().to_string();
+    let arr = free_quota_query(&mut secret, &account_id, &[model.to_string()]).ok()?;
+    let lower = model.to_ascii_lowercase();
+    arr.iter()
+        .find(|x| x["modelName"].as_str().map(|m| m.trim().eq_ignore_ascii_case(&lower)).unwrap_or(false))
+        .or_else(|| arr.first())
+        .cloned()
+}
+
+/// 插件设置：「仅使用免费额度」开关（开启/关闭双向，默认开启）。
+/// 设置读取失败时按开启处理（保持免费模式安全边界）。
+fn free_quota_only_enabled() -> bool {
+    sdk::settings::get(SETTING_FREE_QUOTA_ONLY)
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// 同步官方按模型「仅使用免费额度」开关：
+/// 插件设置为开启 → 把账号额度记录中的模型逐个设为 enabled=true；
+/// 插件设置为关闭 → 逐个设为 enabled=false（允许官方按模型定价继续调用）。
+/// 仅团队 Leader 可改；失败不阻断主流程，返回给额度页的提示文字；按账号 1h 缓存，避免重复查询/写入。
+fn sync_free_only_policy(secret: &mut Value, account_id: &str, records: &[Value]) -> Option<String> {
+    let desired = free_quota_only_enabled();
+    let mut models: Vec<String> = Vec::new();
+    for r in records {
+        let key = record_model_key(r);
+        if key.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if !models.iter().any(|m| m.to_ascii_lowercase() == lower) {
+            models.push(key);
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    if let Ok(cached) = state::get(Scope::Account, FREE_ONLY_SYNC_KEY, FREE_ONLY_SYNC_SCHEMA) {
+        let cached_models: Vec<String> = cached.value["models"].as_array()
+            .map(|list| list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let at = cached.value["at"].as_i64().unwrap_or(0);
+        let same = cached_models.len() == models.len()
+            && cached_models.iter().zip(models.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b));
+        let same_desired = cached.value["desired"].as_bool() == Some(desired);
+        if same && same_desired && sdk::now().saturating_sub(at) < FREE_ONLY_SYNC_TTL_MS {
+            return cached.value["note"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+    }
+    let action = if desired { "开启" } else { "关闭" };
+    let fail_hint = if desired {
+        "插件仍按免费额度本地拦截，避免产生扣费。"
+    } else {
+        "官方开关未修改，官方将按当前策略处理；非团队 Leader 可请 Leader 在 SCNet 控制台调整。"
+    };
+    let mut note: Option<String> = None;
+    match free_quota_query(secret, account_id, &models) {
+        Ok(list) => {
+            let mut failed = 0usize;
+            let mut first_err = String::new();
+            for item in &list {
+                if item["enabled"].as_bool() == Some(desired) {
+                    continue;
+                }
+                let Some(name) = item["modelName"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // 只对当前位置与目标不一致的模型逐个切换；同一账号权限一致：首个失败即停止。
+                match mgmt(
+                    secret,
+                    "PUT",
+                    FREE_QUOTA_BATCH,
+                    Some(&json!({ "accountId": account_id, "modelNames": [name], "enabled": desired })),
+                ) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        failed += 1;
+                        if first_err.is_empty() {
+                            first_err = e.message;
+                        }
+                        break;
+                    }
+                }
+            }
+            if failed > 0 {
+                note = Some(format!("{action}「仅使用免费额度」失败：{first_err}｜{fail_hint}"));
+            }
+        }
+        Err(e) => {
+            note = Some(format!("{action}「仅使用免费额度」失败：{}｜{fail_hint}", e.message));
+        }
+    }
+    let value = json!({ "models": models, "desired": desired, "note": note, "at": sdk::now() });
+    let revision = state::get(Scope::Account, FREE_ONLY_SYNC_KEY, FREE_ONLY_SYNC_SCHEMA)
+        .map(|s| s.revision)
+        .unwrap_or(0);
+    let _ = state::compare_exchange(
+        Scope::Account,
+        FREE_ONLY_SYNC_KEY,
+        FREE_ONLY_SYNC_SCHEMA,
+        revision,
+        value,
+        FREE_ONLY_SYNC_TTL_MS,
+    );
+    note
+}
+
+/// 把插件「仅使用免费额度」设置与官方开关状态拼进提示，明确当前是否允许按量计费。
+fn policy_note(model: &str) -> String {
+    let setting_on = free_quota_only_enabled();
+    let Some(p) = quota_policy(model) else {
+        return if setting_on {
+            String::new()
+        } else {
+            "插件设置已关闭「仅使用免费额度」，但读不到官方开关状态；官方将按自身策略处理。".to_string()
+        };
+    };
+    match (setting_on, p["enabled"].as_bool(), p["exhausted"].as_bool()) {
+        (true, Some(true), _) => "客户端「仅使用免费额度」已开启：额度用尽或过期时上游会停止调用。".to_string(),
+        (true, Some(false), Some(true)) => "客户端「仅使用免费额度」未开启（官方允许按模型定价继续调用）；插件本地仍按免费额度拦截，请开启插件设置「仅使用免费额度」或让团队 Leader 修改官方开关。".to_string(),
+        (true, Some(false), _) => "客户端「仅使用免费额度」未开启；插件本地仍按免费额度拦截。".to_string(),
+        (false, Some(false), _) => "插件已关闭「仅使用免费额度」，官方开关为关闭：允许按模型定价继续调用，请留意计费。".to_string(),
+        (false, Some(true), _) => "插件设置已关闭「仅使用免费额度」，但官方开关仍为开启（可能当前账号非团队 Leader）；额度用尽或过期时上游仍会停止调用。".to_string(),
+        (false, None, _) => "插件设置已关闭「仅使用免费额度」，但未能确认官方开关状态。".to_string(),
+        _ => String::new(),
     }
 }
 
-/// 402 精准归因：区分「该模型本来就没有免费额度」与「额度已用尽」。
-fn quota_hint_error(model: &str, body: &Value) -> Error {
+fn with_policy_note(msg: String, model: &str) -> String {
+    let note = policy_note(model);
+    if note.is_empty() {
+        msg
+    } else {
+        format!("{msg}｜{note}")
+    }
+}
+
+/// 请求前预检（限制器核心）：
+/// 0) 先读额度并同步官方「仅使用免费额度」开关；插件设置为关闭时不再本地拦截，交给上游按模型定价/余额处理；
+/// 1) 命中按模型专属有效套餐 → 余额为 0 直接 402，余额 >0 放行；
+/// 2) 该模型有专属套餐但已过期/停用 → 直接 402（通用资源包不覆盖这类模型）；
+/// 3) 从无专属套餐的模型 → 通用资源包 `LLMAPI` 有余额放行，否则 402。
+/// `merge_plans` 已剔除过期/停用套餐；读不到明细（KEY 登录）时放行，交给上游 402/434 兜底。
+fn preflight_quota(model: &str) -> Option<Error> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let snapshot = quota_plans()?;
+    if !free_quota_only_enabled() {
+        return None;
+    }
+    if snapshot.plans.is_empty() && snapshot.known_models.is_empty() {
+        return None;
+    }
+    if let Some(p) = quota_plan_hit(&snapshot.plans, model) {
+        if p.balance > 0.0 {
+            return None;
+        }
+        let msg = format!(
+            "模型「{model}」的免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）｜额度重置或领取活动券后即可继续。",
+            p.limit,
+            p.plans
+        );
+        return Some(Error::http(402, with_policy_note(msg, &p.model)).with_code("quota_exhausted"));
+    }
+    if let Some(known) = known_model_hit(&snapshot.known_models, model) {
+        let msg = format!(
+            "模型「{model}」的免费额度已过期或已用尽，且通用资源包 LLMAPI 不覆盖该模型｜当前有效额度：{}。请领取/重置额度或换用其他免费模型。",
+            plan_available_text(&snapshot.plans)
+        );
+        return Some(Error::http(402, with_policy_note(msg, known)).with_code("quota_exhausted"));
+    }
+    match generic_quota_total(&snapshot.plans) {
+        Some(left) if left > 0.0 => None,
+        Some(left) => {
+            let msg = format!(
+                "模型「{model}」无按模型专属免费额度，通用资源包 LLMAPI 已用尽（剩 {left:.0}）｜当前有效额度：{}。请领取活动券或等待额度重置，或换用其他免费模型。",
+                plan_available_text(&snapshot.plans)
+            );
+            Some(Error::http(402, with_policy_note(msg, model)).with_code("quota_exhausted"))
+        }
+        None => {
+            let msg = format!(
+                "模型「{model}」不在本账号的免费额度范围｜当前有效额度：{}。请换用免费模型，或到超算互联网控制台为该模型开通额度。",
+                plan_available_text(&snapshot.plans)
+            );
+            Some(Error::http(402, with_policy_note(msg, model)).with_code("quota_exhausted"))
+        }
+    }
+}
+
+/// 402 / 434 精准归因：区分通用包、按模型额度用尽/过期、未开通，以及官方「仅使用免费额度」开关状态。
+fn quota_hint_error(model: &str, status: u16, body: &Value) -> Error {
     let raw = text(body, &["msg", "message", "error_description"]);
     let raw = if raw.is_empty() {
         body["error"]["message"].as_str().unwrap_or("Insufficient Balance").to_string()
     } else { raw };
-    match quota_plans() {
-        Some(plans) if !model.is_empty() && quota_plan_hit(&plans, model).is_none() => {
-            let avail = plan_available_text(&plans);
-            Error::http(
-                402,
-                format!("{raw}｜模型「{model}」不在当前账号的免费额度范围内（有额度的模型：{avail}）。换用免费模型，或到控制台为该模型开通额度。"),
-            )
-            .with_code("quota_exhausted")
+    let code = body_error_code(body);
+    let is_free_stop = status == 434 || code == "434"
+        || raw.contains("free quota for this model has been exhausted or expired");
+    let reason = if is_free_stop {
+        "免费额度已用尽或过期，上游已停止调用（HTTP 434）".to_string()
+    } else { raw };
+    let snapshot = quota_plans();
+    let (detail, policy_model) = match snapshot {
+        Some(snap) if !model.is_empty() => {
+            if let Some(p) = quota_plan_hit(&snap.plans, model) {
+                let detail = if p.balance <= 0.0 {
+                    format!(
+                        "模型「{model}」的免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）；等待额度重置或领取活动券后重试",
+                        p.limit, p.plans
+                    )
+                } else {
+                    format!(
+                        "上游判定免费额度已用尽或过期（本地缓存剩 {:.0} tokens），请刷新额度或到控制台核对",
+                        p.balance
+                    )
+                };
+                (detail, p.model.clone())
+            } else if let Some(known) = known_model_hit(&snap.known_models, model) {
+                (
+                    format!(
+                        "模型「{model}」的按模型免费额度已过期或已用尽；通用资源包 LLMAPI 不覆盖该模型。当前有效额度：{}",
+                        plan_available_text(&snap.plans)
+                    ),
+                    known.to_string(),
+                )
+            } else {
+                match generic_quota_total(&snap.plans) {
+                    Some(left) if left > 0.0 => (
+                        format!(
+                            "通用资源包 LLMAPI 仍有余额（剩 {:.0} tokens），但上游仍判定该模型免费额度不可用（可能该模型不适用通用资源包或额度已过期）；当前有效额度：{}",
+                            left,
+                            plan_available_text(&snap.plans)
+                        ),
+                        model.to_string(),
+                    ),
+                    Some(left) => (
+                        format!(
+                            "通用资源包 LLMAPI 已用尽（剩 {:.0}）；当前有效额度：{}",
+                            left,
+                            plan_available_text(&snap.plans)
+                        ),
+                        model.to_string(),
+                    ),
+                    None => (
+                        format!(
+                            "模型「{model}」不在当前账号的免费额度范围内（当前有效额度：{}）；换用免费模型或到控制台为该模型开通额度",
+                            plan_available_text(&snap.plans)
+                        ),
+                        model.to_string(),
+                    ),
+                }
+            }
         }
-        Some(_) => Error::http(
-            402,
-            format!("{raw}｜模型「{model}」的免费额度已用尽，等待额度重置或先领取活动券。"),
-        )
-        .with_code("quota_exhausted"),
-        None => Error::http(
-            402,
-            format!("{raw}｜额度不足（KEY 登录读不到额度明细，请在超算互联网控制台核对该模型是否开通）。"),
-        )
-        .with_code("quota_exhausted"),
+        Some(snap) => (
+            format!("当前有效额度：{}", plan_available_text(&snap.plans)),
+            String::new(),
+        ),
+        None => (
+            "KEY 登录读不到额度明细，请在超算互联网控制台核对该模型是否开通；或刷新/领取额度后重试".to_string(),
+            model.to_string(),
+        ),
+    };
+    let mut msg = format!("{reason}｜{detail}");
+    if !policy_model.is_empty() {
+        let note = policy_note(&policy_model);
+        if !note.is_empty() {
+            msg.push('｜');
+            msg.push_str(&note);
+        }
     }
+    Error::http(402, msg).with_code("quota_exhausted")
 }
 
 fn error_event(error: &Error) -> Value {
@@ -2155,9 +2541,9 @@ fn conversation(params: &mut Value) -> Result<()> {
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
         let v: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        if status == 402 {
+        if is_quota_error(status, &v) {
             let model = body["model"].as_str().unwrap_or("").to_string();
-            return Err(redact(quota_hint_error(&model, &v), &protected));
+            return Err(redact(quota_hint_error(&model, status, &v), &protected));
         }
         return Err(redact(http_error(status, &v), &protected));
     }
