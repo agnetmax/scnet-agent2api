@@ -18,7 +18,9 @@
     "state.v1",
     "clock.v1",
     "locks.v1",
-    "errors.v1"
+    "errors.v1",
+    "settings.v1",
+    "settings.schema.v1"
   ],
   "origins": [
     "https://www.scnet.cn",
