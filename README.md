@@ -6,7 +6,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
 - 当前版本：**0.1.17**（客户端指纹 `4.5.1`）
 - 最新包：`dist/scnet-agent2api-0.1.17-wasm32-unknown-unknown.zip`
-  （334,134 字节，SHA256 `411cc8f1025fa8343953c4e8d01149fd67d20ef7f4de68f0b3e9ed26c5852ebe`）
+  （334,634 字节，SHA256 `5e46cdfaaad5d1ffd05fa5b87d54d4d6a1606144c4e24cfb59c37506b10e3223`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
 - 免费额度分两类：按模型专属套餐（如 **GLM-5.3-Flash**、**SCNet-Max**）与通用资源包 **LLMAPI**（覆盖无专属额度的模型）；上游 402/434 统一归类为 `quota_limited`。
 
@@ -16,7 +16,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 - **额度统计**：按模型输出 `windows` / `quotaSources` / `totalLeft`，自动叠加同模型多个套餐；
   **有效但剩余 0 的套餐保留窗口**，仅剔除过期/停用；`LLMAPI` 通用资源包单列展示；模型名优先读 4.5.1 的 `modelName`。
 - **免费额度预检**：按模型专属有效套餐优先判定（余额 0 即本地 402，不被通用包绕过）；专属套餐已过期/停用的模型不被 `LLMAPI` 覆盖；从无专属套餐的模型由通用包余额决定是否放行；上游 434 归为 402 `quota_exhausted` 并给中文归因。
-- **官方「仅使用免费额度」开关**：提供插件设置 `autoEnableFreeOnly`（默认开启），额度刷新/对话前自动把账号免费额度记录中处于关闭状态的模型通过 `PUT /acx/llm/account/model/free-quota/batch` 切到「仅使用免费额度」（仅团队 Leader 可改，失败不阻断并在额度页 `note` 提示）；关闭该设置后不改账号策略，仅在拦截提示中展示官方 `enabled/exhausted` 状态。开关关闭时客户端允许转按量计费，本插件仍按免费模式本地拦截，避免产生扣费。
+- **官方「仅使用免费额度」开关**：提供插件设置 `freeQuotaOnly`（默认开启，双向切换），与 SCNet 官方按模型开关同步：开启时把账号免费额度记录中的模型逐个设为 `enabled=true` 并在本地按免费额度预检拦截；关闭时逐个设为 `enabled=false`（允许官方按模型定价继续计费），本地不再按免费额度拦截。仅团队 Leader 可改，失败不阻断并在额度页 `note` 提示；按账号 1h 缓存，切换设置后下一次对话/额度刷新立即重新同步。
 - **模型目录**：`/api/llm/v1/models`（需账号鉴权，`refresh_uses_account: true`），当前约 32 个模型。
 - **活动签到**：每日首次续期自动领客户端活动券（幂等）；设备券按 `device_serial` 领取，缺失则跳过。
 - **会话续期**：按官方桌面端 3 小时节奏调用 `/acx/user/users/current-user-info?includeToken=true&refresh=true`，同步 `data.token` 与 Set-Cookie；仅 HTTP/业务码 401、业务码 1015 判过期并用桌面令牌 `tokenLogin` 重建；408/429/5xx/网络错误不误报重登。
@@ -77,7 +77,7 @@ pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 
 ## 版本记录
 
-- **0.1.17**：对齐最新客户端 4.5.1（请求头/UA 版本升 4.5.1）。修复 issue #4：`statistics` 优先读取 `modelName`，识别 `LLMAPI`/`LLMAPI-*`/`LLMAPI_*` 通用资源包并不再当模型名；预检先判按模型专属额度（零额度本地 402），专属套餐过期/停用的模型不被通用包覆盖，无专属套餐模型由通用包余额放行；上游 HTTP 434（或 body `error.code=434`）归类为 402 `quota_exhausted` 并给中文归因。支持 4.5.1 新增按模型「仅使用免费额度」开关：新增设置 `autoEnableFreeOnly`（默认开启，可切换），自动把账号记录中的模型通过 `free-quota/batch` 切到 `enabled=true`（1h 缓存、逐模型 PUT、失败不阻断并在 `usage.note` 提示）；关闭设置时只读展示官方开关状态；无论开关状态，插件仍按免费模式本地拦截，避免按量扣费。修复账号列表令牌有效期展示：账号登录与 KEY 登录的 `account_view` 均返回 `longLived: true`（与 `account_features.long_lived` 一致），列表显示「长期有效」。
+- **0.1.17**：对齐最新客户端 4.5.1（请求头/UA 版本升 4.5.1）。修复 issue #4：`statistics` 优先读取 `modelName`，识别 `LLMAPI`/`LLMAPI-*`/`LLMAPI_*` 通用资源包并不再当模型名；预检先判按模型专属额度（零额度本地 402），专属套餐过期/停用的模型不被通用包覆盖，无专属套餐模型由通用包余额放行；上游 HTTP 434（或 body `error.code=434`）归类为 402 `quota_exhausted` 并给中文归因。支持 4.5.1 新增按模型「仅使用免费额度」开关：新增设置 `freeQuotaOnly`（默认开启，双向切换），自动把账号记录中的模型通过 `free-quota/batch` 同步为 `enabled=true` 或 `enabled=false`（1h 缓存、逐模型 PUT、失败不阻断并在 `usage.note` 提示）；开启时插件本地按免费额度预检拦截，关闭时允许官方按模型定价计费且本地不再拦截；切换设置后缓存失配会立即重拉同步（缓存 schema 升至 `scnet-quota-plans-v7` / `scnet-free-only-sync-v2`）。修复账号列表令牌有效期展示：账号登录与 KEY 登录的 `account_view` 均返回 `longLived: true`（与 `account_features.long_lived` 一致），列表显示「长期有效」。
 - **0.1.16**：修复登录态频繁丢失：会话续期对齐官方 3 小时周期并加账号锁与缓存复查，`data.token` 优先写回（兼容 `accessToken`）；仅 401/1015 判过期并走无陈旧 Cookie 的 `tokenLogin`，暂时性 5xx/网络错误不再误报 `login_required`；`mgmt` 不再吸收失败响应的 Set-Cookie，支持删除过期 Cookie；查额度/签到/活动状态前按需续期，401 强制刷新重试一次；对话在暂时性续期失败时继续使用已有 API Key。
 - **0.1.15**：SDK 仓库停用 `beta` 分支并合并回 `main`；将 `Cargo.toml` 与默认 `build.ps1` 的 SDK 依赖从 `beta` 切回 `main`，修复默认构建 404；使用 12/29 最新 `main` SDK 编译验证通过，插件协议与功能无变化。
 - **0.1.14**：接入新版 SDK 标准化接口——`error_semantics` 改用 `attach_semantics` / `semantic` 声明 `login_required → relogin_required`（额度按模型独立计算，不声明账号级 `quota_exhausted`）；图形验证码交互改用 SDK `Qr::image_data_url`；WASM 导出 `a2a_message_limit`（128 MiB 通道上限）。
