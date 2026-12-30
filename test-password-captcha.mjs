@@ -269,7 +269,7 @@ const login1 = seenLoginForms[seenLoginForms.length - 1];
 check(login1.captcha === '0000' && login1.captchaKey === 'captcha:TEST1', '首次登录未提交 captcha/captchaKey');
 check(Buffer.from(login1.password, 'base64').length === 64, '密码并非 RSA-512 密文');
 check(login1.password !== 'secret123' && !login1.password.includes('secret123'), '密码不应明文提交');
-check((seenLoginHeaders[seenLoginHeaders.length - 1]['user-agent'] || '').includes('scnet-client/4.5.0'), '密码登录缺 scnet-client/4.5.0 UA');
+check((seenLoginHeaders[seenLoginHeaders.length - 1]['user-agent'] || '').includes('scnet-client/4.5.1'), '密码登录缺 scnet-client/4.5.1 UA');
 check((seenLoginHeaders[seenLoginHeaders.length - 1].cookie || '').includes('JSESSIONID=cap-1'), '密码登录未带验证码会话 Cookie');
 console.log('[PASS] 错误验证码 1006：自动换新 captchaKey/图片、保持 pending，RSA 密文 + UA + 验证码 Cookie 均正确');
 
